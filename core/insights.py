@@ -181,6 +181,8 @@ def ai_context(v: View, question=""):
     for bid in sorted(set(re.findall(r"EST\d{3}-D\d{2}-B\d{2}", question.upper())))[:3]:
         story = block_story(r, bid, v.price)
         parts.append(f"BLOCK {bid}: {story or 'not found in the data.'}")
+    from core.ai import conditions_brief
+    parts.append(conditions_brief(r.df, question))  # pH, rainfall and best conditions, as in the web chatbot
     for est in v.f.estate_name.unique():
         if _short(est).lower() in question.lower():
             parts.append(f"ESTATE {est} top 5 blocks:\n" + v.act[v.act.estate_name == est].head(5)[

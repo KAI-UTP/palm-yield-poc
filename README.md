@@ -60,6 +60,18 @@ PalmYield's Settings. In production the key sits on the server instead.
 `core/ai.py` is the server-side AI layer for that production setup: pluggable between Gemini and Claude, grounded on a
 brief of computed results, and told never to invent numbers.
 
+**Best conditions per block** (`core/optimal.py`, card in `web/opt.js`): for each block, the max yield it could reach
+and the field conditions that get it there (soil pH, moisture, drainage, flooding, leaf N/K/Mg, fertilizer). Each target
+is the range where yield vs age peers was best in the data; the gains overlap, so the total is capped at what the best
+10% of blocks of the same age reach. The chatbot answers "What conditions give max yield for EST001-D01-B01?",
+"Why is EST001-D01-B01 low?", "What should Telong fix first?", "What if we fix drains in …?" and more;
+`tests/test_web.py` runs 20 client-style questions through the real engine in a headless browser and checks that none
+gets "I don't know". Chats are tagged with their blocks and estates, searchable by block, and export to CSV.
+
+**Data from another provider** (`core/import_map.py`): fill in `data/mapping_template.csv` once (their column name next
+to ours); the Workbench's Data sources page then renames the columns of every file from that provider and reports
+missing columns and values that look wrong, before the pipeline runs.
+
 ## REST API
 
 ```bash

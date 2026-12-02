@@ -14,6 +14,7 @@ sys.path.insert(0, str(ROOT))
 import pandas as pd  # noqa: E402
 
 from core.store import FFB_PRICE_2025, load_results  # noqa: E402
+from core.optimal import optimal_conditions  # noqa: E402
 
 LEVER_COLS = ["harvest_round", "road_access", "drain_upkeep", "flooding", "leaf_k", "leaf_mg",
               "ganoderma", "bagworm", "missing_palms", "weeds"]
@@ -131,6 +132,7 @@ def build(base=ROOT / "data", source_name=None, published_by=None):
         "age_curve": records(age),
         "relations": relations(df),
         "rain_lags": rain_lags(df),
+        "optimal": optimal_conditions(df),  # max yield per block and the conditions that get it there (Li Kai)
         "cycle_days": r2(df.harvest_interval_days.median(), 0),
         "cv_sample":records(r.M["forecast_cv"].sample(600, random_state=1)[["actual_next", "predicted"]]),
     }

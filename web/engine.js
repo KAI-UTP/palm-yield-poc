@@ -39,6 +39,7 @@
 
   /* Everything a page needs for the blocks in scope. */
   function scope(D, estate, price) {
+    if (window.PYOPT) { PYOPT.D = D; PYOPT.price = price; }  // so PYOPT.card(block) works with one argument
     const blocks = estate ? D.blocks.filter((b) => b.estate === estate) : D.blocks;
     const totalT = sum(blocks, (b) => (b.all_levers || 0) * b.area);
     const leverT = Object.keys(LEVERS).map((k) => ({
@@ -193,7 +194,207 @@
       `\n\n**Sources:** ${PYK.cite(n).map((s) => s.name).join("; ")}.`, chart: null };
   }
 
+  /* ---------- Best conditions, best scenario, "why" and estate answers (Li Kai) ----------
+     D.optimal comes from core/optimal.py: for each block, the max yield it could reach and the conditions that get it there. */
+  const OPT_NOTE = { soil_ph: "soil_ph", soil_moisture_pct: "waterlogging", drainage_maintenance_score_1_5: "waterlogging", flooding_days: "waterlogging",
+    leaf_n_pct: "leaf_nutrients", leaf_k_pct: "leaf_nutrients", leaf_mg_pct: "leaf_nutrients", fertilizer_total_kg_ha: "leaf_nutrients" };
+  const OPT_STEPS = {
+    soil_ph: { raise: ["Re-test soil pH, then lime (ground magnesium limestone or dolomite) at the rate the agronomist sets", "Apply lime away from the fertilizer round; re-test after 6 to 12 months"],
+      lower: ["Stop liming this block and re-test soil pH next season"] },
+    soil_moisture_pct: { lower: ["Clear and deepen field drains; fix outlets before the wet season"], raise: ["Keep soil cover and empty-fruit-bunch mulch to hold moisture"] },
+    drainage_maintenance_score_1_5: { raise: ["Clear and deepen drains; inspect them every round"] },
+    flooding_days: { lower: ["Install or repair water gates and outlets; clear blocked outlets before the wet season"] },
+    leaf_n_pct: { raise: ["Check the nitrogen rate and timing in the next fertilizer round; re-sample leaf 17"] },
+    leaf_k_pct: { raise: ["Raise potassium (MOP) in the next fertilizer round; re-sample leaf 17"] },
+    leaf_mg_pct: { raise: ["Apply kieserite for magnesium; re-sample leaf 17"] },
+    fertilizer_total_kg_ha: { raise: ["Make sure this block gets its full fertilizer round this cycle"] },
+  };
+  // model levers that measure the same thing as a condition: show only the larger of the two, never both
+  const SAME = { flooding: "flooding_days", leaf_k: "leaf_k_pct", leaf_mg: "leaf_mg_pct", drain_upkeep: "drainage_maintenance_score_1_5" };
+  const LEVER_SIG = { road_access: ["road_accessibility_score_1_5", (v) => `score ${fmt.n(v, 1)} of 5`], harvest_round: ["harvest_interval_days", (v) => `${fmt.n(v)}-day round`],
+    flooding: ["flooding_days", (v) => `${fmt.n(v)} flooding days`], leaf_k: ["leaf_k_pct", (v) => `leaf K ${fmt.n(v, 2)}%`], leaf_mg: ["leaf_mg_pct", (v) => `leaf Mg ${fmt.n(v, 2)}%`],
+    ganoderma: ["ganoderma_incidence_pct", (v) => `${fmt.n(v, 1)}% of palms`], bagworm: ["bagworm_incidence_pct", (v) => `${fmt.n(v, 1)}% incidence`],
+    missing_palms: ["missing_palm_pct", (v) => `${fmt.n(v, 1)}% missing`], weeds: ["weed_cover_pct", (v) => `${fmt.n(v)}% weed cover`] };
+
+  const optMeta = (D, k) => ((D.optimal && D.optimal.factors) || []).find((f) => f.key === k);
+  const optVal = (f, v) => (f.unit === "pH" ? `pH ${fmt.n(v, 1)}` : f.unit === "1-5" ? `${fmt.n(v, 1)} of 5` : `${fmt.n(v, f.dec)} ${f.unit}`);
+  const optTarget = (f) => (f.unit === "pH" ? `pH ${fmt.n(f.lo, 1)}–${fmt.n(f.hi, 1)}` : f.unit === "1-5" ? `${fmt.n(f.lo, 1)}–${fmt.n(f.hi, 1)} of 5` : `${fmt.n(f.lo, f.dec)}–${fmt.n(f.hi, f.dec)} ${f.unit}`);
+
+  /* One block's best conditions, with labels: {now, max, factors: [{key, label, now, target, gain, gap, dir, ...}]} or null. */
+  function optimal(D, b) {
+    const o = D.optimal && D.optimal.blocks && D.optimal.blocks[b.id];
+    if (!o) return null;
+    const factors = o.f.map(([key, now, gain, gap]) => { const f = optMeta(D, key); return f && { ...f, now, gain, gap, dir: now < f.lo ? "raise" : "lower" }; }).filter(Boolean);
+    return { now: o.now, max: o.max, factors };
+  }
+
+  const notesFor = (keys) => (window.PYK ? [...new Set(keys.map((k) => OPT_NOTE[k]).filter(Boolean))].map((id) => PYK.NOTES.find((n) => n.id === id)).filter(Boolean) : []);
+  const sourcesLine = (notes) => { const s = [...new Set(notes.flatMap((n) => PYK.cite(n)).map((x) => x.name))]; return s.length ? `**Sources:** ${s.join("; ")}.` : ""; };
+
+  /* 3.2: "What conditions give max yield for this block?" */
+  function bestScenario(D, b, price) {
+    const o = optimal(D, b);
+    if (!o) return null;
+    const rm = (t) => fmt.rm(t * b.area * price);
+    const up = o.max - o.now;
+    const parts = [`**Best scenario for ${b.id}** (${b.estate}, ${b.age_band}, ${fmt.n(b.area, 1)} ha): yield now **${fmt.n(o.now, 1)} t/ha/yr**; ` +
+      (up >= 0.05 ? `with the conditions below it could reach about **${fmt.n(o.max, 1)} t/ha/yr** (+${fmt.n(up, 1)}), worth about **${rm(up)} a year**.` : "it is already at the level the best blocks of its age reach.")];
+    if (o.factors.length) {
+      parts.push("**Conditions to reach it**, biggest gain first (factor: now → target in your data, gain):\n" +
+        o.factors.map((f, i) => `- **${i + 1}. ${f.label}:** ${optVal(f, f.now)} → **${optTarget(f)}** (${f.dir}), +${fmt.n(f.gain, 2)} t/ha/yr, about ${rm(f.gain)} a year`).join("\n"));
+      parts.push("**Steps:**\n" + o.factors.slice(0, 3).flatMap((f) => (OPT_STEPS[f.key] || {})[f.dir] || []).map((s) => `- ${s}`).join("\n"));
+    }
+    const lev = Object.entries(b.levers).filter(([k]) => !SAME[k] || !o.factors.some((f) => f.key === SAME[k])).sort((x, y) => y[1] - x[1]).slice(0, 3);
+    if (lev.length) parts.push("**Also from the yield model** (management fixes): " + lev.map(([k, v]) => `${LEVERS[k].issue.toLowerCase()} +${fmt.n(v, 2)} t/ha/yr`).join("; ") + `. Do first: ${b.action.toLowerCase()}.`);
+    const notes = notesFor(o.factors.map((f) => f.key));
+    if (notes.length) parts.push(sourcesLine(notes));
+    parts.push("How this is worked out: each target is the range where yield vs age peers was best in your data. The gains overlap, so the total is capped at what the best 10% of blocks of the same age reach. Synthetic sample: confirm targets with your agronomist and prove on trial blocks.");
+    return { text: parts.join("\n\n"), chart: "block", block: b.id, topic: "best" };
+  }
+
+  /* 3.3: "Why is this block low?": causes ranked by size, each against the best range in the data, plus recent changes. */
+  function whyBlock(D, b, price) {
+    const o = optimal(D, b);
+    const causes = [];
+    for (const f of (o ? o.factors : [])) {
+      causes.push({ size: Math.abs(f.gap), text: `**${f.label} ${f.unit === "pH" ? fmt.n(f.now, 1) : optVal(f, f.now)}**, ${f.dir === "raise" ? "below" : "above"} the best range ${optTarget(f)} in your data: about ${fmt.signed(f.gap, 1)} t/ha/yr (${fmt.n(f.best_n)} block-cycles in the best range)`, key: f.key });
+    }
+    for (const [k, v] of Object.entries(b.levers)) {
+      const dup = causes.find((c) => c.key === SAME[k]);
+      if (dup && dup.size >= v) continue;
+      if (dup) causes.splice(causes.indexOf(dup), 1);
+      const sig = LEVER_SIG[k] && b.signals[LEVER_SIG[k][0]] != null ? ` (${LEVER_SIG[k][1](b.signals[LEVER_SIG[k][0]])})` : "";
+      causes.push({ size: v, text: `**${LEVERS[k].issue}**${sig}: about −${fmt.n(v, 1)} t/ha/yr (yield model, checked on blocks it never saw)`, key: k });
+    }
+    causes.sort((x, y) => y.size - x.size);
+    const low = b.vs_peers < 0;
+    const parts = [`**${low ? `Why ${b.id} is low` : `${b.id} is not low`}:** ${fmt.n(b.yield, 1)} t/ha/yr, **${fmt.signed(b.vs_peers, 1)}** against palms of the same age (${fmt.n(b.peer, 1)}).` +
+      (causes.length ? ` ${low ? "Causes" : "Still, it could gain from these"}, largest first:` : " No controllable cause stands out; its yield follows its age.")];
+    if (causes.length) parts.push(causes.slice(0, 6).map((c) => `- ${c.text}`).join("\n"));
+    const fw = D.forecast_why && D.forecast_why[b.id];
+    if (fw && fw.length) parts.push("**What drives next cycle's forecast:** " + fw.slice(0, 3).map((x) => `${x.factor.replace(/_/g, " ")} ${fmt.signed(x.effect, 1)} t/ha/yr`).join("; ") + ".");
+    const log = window.PYLOG && PYLOG.list ? PYLOG.list(b.id) || [] : [];
+    if (log.length) parts.push("**Done recently on this block:** " + log.slice(0, 3).map((e) => `${e.date} ${e.type}${e.what ? ": " + e.what : ""}`).join("; ") + ". Check the effect over the next 2 to 3 cycles.");
+    if (o && o.max - o.now >= 0.05) parts.push(`**Do first:** ${b.action}. Fixing all of these could lift it to about ${fmt.n(o.max, 1)} t/ha/yr (${fmt.rm((o.max - o.now) * b.area * price)} a year).`);
+    else parts.push(`**Do first:** ${b.action}.`);
+    parts.push("Proof: every range comes from your own block-cycles, compared with palms of the same age. Synthetic sample: confirm in the field.");
+    return { text: parts.join("\n\n"), chart: "block", block: b.id, topic: "why" };
+  }
+
+  /* "Solution per estate": causes, condition gaps, best scenario and a short plan. */
+  function estateAnswer(D, S, name, price) {
+    const E = scope(D, name, price);
+    const e = E.estates[0];
+    if (!e) return null;
+    const conds = {};
+    let now = 0, max = 0, area = 0;
+    for (const b of E.blocks) {
+      const o = optimal(D, b);
+      if (!o) continue;
+      now += o.now * b.area; max += o.max * b.area; area += b.area;
+      for (const f of o.factors) { const c = conds[f.key] || (conds[f.key] = { f, blocks: 0, t: 0 }); c.blocks++; c.t += f.gain * b.area; }
+    }
+    const cs = Object.values(conds).sort((x, y) => y.t - x.t).slice(0, 3);
+    const top = [...E.blocks].sort((a, b) => a.rank - b.rank).slice(0, 3);
+    const parts = [`**${e.estate}** (${e.region}): ${e.blocks} blocks, ${fmt.n(e.area)} ha, average yield ${fmt.n(e.yield, 1)} t/ha/yr, **${fmt.signed(e.vs_peers)}** vs age peers. ${e.high} blocks are high risk next cycle.`];
+    if (E.leverT.length) parts.push("**Main management causes** (t FFB a year if fixed):\n" + E.leverT.slice(0, 3).map((l) => `- **${l.issue}:** ${fmt.n(l.t)} t (${fmt.rm(l.t * price)}), ${l.blocks} blocks. ${l.action}`).join("\n"));
+    if (cs.length) parts.push("**Field conditions outside the best range:**\n" + cs.map((c) => `- **${c.f.label}:** ${c.blocks} blocks outside ${optTarget(c.f)}, about ${fmt.n(c.t)} t a year`).join("\n"));
+    if (area) parts.push(`**Best scenario:** from ${fmt.n(now / area, 1)} to about **${fmt.n(max / area, 1)} t/ha/yr** across the estate, about ${fmt.n(max - now)} t FFB (${fmt.rm((max - now) * price)}) a year, capped at what the best blocks of each age reach.`);
+    const plan = [E.leverT[0] && `${E.leverT[0].action} on the ${E.leverT[0].blocks} blocks it affects`, cs[0] && `${(OPT_STEPS[cs[0].f.key] || {})[cs[0].f.key === "soil_ph" ? "raise" : Object.keys(OPT_STEPS[cs[0].f.key] || {})[0]]?.[0] || "Fix " + cs[0].f.label.toLowerCase()} (${cs[0].blocks} blocks)`,
+      top[0] && `Start with ${top.map((b) => b.id).join(", ")}`].filter(Boolean);
+    parts.push("**Plan for this estate:**\n" + plan.map((p, i) => `- ${i + 1}. ${p}`).join("\n"));
+    return { text: parts.join("\n\n"), chart: "top_blocks", topic: "estate", estate: e.estate };
+  }
+
+  /* Best conditions across all blocks in view. */
+  function bestOverall(D, S) {
+    const fs = (D.optimal && D.optimal.factors) || [];
+    if (!fs.length) return null;
+    const rows = S.blocks.map((b) => ({ b, o: optimal(D, b) })).filter((x) => x.o).map((x) => ({ ...x, up: x.o.max - x.o.now })).sort((a, b) => b.up * b.b.area - a.up * a.b.area);
+    const t = rows.reduce((s, x) => s + x.up * x.b.area, 0);
+    return { text: `**Best conditions in your data** (the range where yield vs age peers was highest):\n` +
+      fs.map((f) => `- **${f.label}:** ${optTarget(f)} (${fmt.signed(f.best_gap)} t/ha/yr vs age peers, ${fmt.n(f.best_n)} block-cycles)`).join("\n") +
+      `\n\nBringing every block in view to its best conditions is worth up to about **${fmt.n(t)} t FFB (${fmt.rm(t * S.price)}) a year**, capped at what the best blocks of each age reach. This is the upper bound; the action plan's ${fmt.rm(S.totalRM)} counts only the management fixes the yield model confirms. Furthest below their max:\n` +
+      rows.slice(0, 5).map((x) => `- **${x.b.id}** (${x.b.estate.replace(" Estate", "")}): ${fmt.n(x.o.now, 1)} → ${fmt.n(x.o.max, 1)} t/ha/yr`).join("\n") +
+      "\n\nAsk about one block for its own targets, e.g. *What conditions give max yield for " + (rows[0] ? rows[0].b.id : "EST001-D01-B01") + "?*", chart: "rel_soil_ph", topic: "best" };
+  }
+
+  /* "Which blocks lose the most money?" */
+  function lostMoney(D, S) {
+    const top = [...S.blocks].sort((a, b) => (b.all_levers || 0) * b.area - (a.all_levers || 0) * a.area).slice(0, 8);
+    return { text: `**These blocks lose the most money** (yield the model says is recoverable, at RM ${fmt.n(S.price)}/t):\n` +
+      top.map((b) => `- **${b.id}** (${b.estate.replace(" Estate", "")}, ${fmt.n(b.area)} ha): about **${fmt.rm((b.all_levers || 0) * b.area * S.price)} a year**; ${b.issues || "no single cause"}. First: ${b.action.toLowerCase()}`).join("\n") +
+      `\n\nAcross all blocks in view, ${fmt.rm(S.totalRM)} a year is at stake, before costs.`, chart: "top_blocks", topic: "money" };
+  }
+
+  /* "Why did yield drop this cycle?" from each block's yield history. */
+  function cycleDrop(D, S) {
+    const bs = S.blocks.filter((b) => b.history && b.history.length >= 2);
+    if (!bs.length) return null;
+    const ch = (b) => b.history[b.history.length - 1] - b.history[b.history.length - 2];
+    const avg = wavg(bs.map((b) => ({ ...b, d: ch(b) })), "d");
+    const down = bs.filter((b) => ch(b) <= -2);
+    const ests = [...new Set(bs.map((b) => b.estate))].map((e) => { const r = bs.filter((b) => b.estate === e); return { e, d: wavg(r.map((b) => ({ ...b, d: ch(b) })), "d") }; }).sort((a, b) => a.d - b.d);
+    // a cause counts only if it is more common among the blocks that dropped than among all blocks
+    const share = (rows, k) => rows.filter((b) => (b.levers[k] || 0) >= 0.1).length / Math.max(1, rows.length);
+    const common = down.length ? Object.keys(LEVERS).map((k) => [k, share(down, k), share(bs, k)]).filter(([, d, a]) => d - a >= 0.1).sort((x, y) => (y[1] - y[2]) - (x[1] - x[2])).slice(0, 3) : [];
+    const n = D.meta.cycle_dates.length;
+    return { text: `**Latest cycle vs the one before** (${D.meta.cycle_dates[n - 2]} → ${D.meta.cycle_dates[n - 1]}): average yield ${avg < 0 ? "fell" : "rose"} **${fmt.signed(avg, 2)} t/ha/yr**. ` +
+      `${down.length} blocks dropped by 2 t/ha/yr or more.\n\n**Where:** ${ests.slice(0, 3).map((x) => `${x.e.replace(" Estate", "")} ${fmt.signed(x.d, 1)}`).join(", ")}.` +
+      (down.length ? (common.length ? `\n\n**More common in the blocks that dropped than elsewhere:** ${common.map(([k, d, a]) => `${LEVERS[k].issue.toLowerCase()} (${Math.round(d * 100)}% of them vs ${Math.round(a * 100)}% of all blocks)`).join(", ")}.`
+        : "\n\n**No single cause stands out:** the blocks that dropped have the same issues as the rest, so most of the change is normal cycle-to-cycle variation.") : "") +
+      (down.length ? `\n\nBiggest drops: ${down.sort((a, b) => ch(a) - ch(b)).slice(0, 4).map((b) => `**${b.id}** ${fmt.signed(ch(b), 1)}`).join(", ")}. Ask *Why is ${down[0].id} low?* for the causes.` : "") +
+      `\n\nNote: harvest cycles here are about ${D.cycle_days || 15} days, so part of any change is normal cycle-to-cycle variation; the data does not yet cover a full year to separate seasonality.`, chart: "estates", topic: "drop" };
+  }
+
+  /* Fallback for "What if pH is 5.0 and drains are fixed in EST…?" until Jing Ying's simulator (window.PYSIM) is loaded. */
+  const WHATIF = [
+    [/\bph\b|lime|liming/i, "soil_ph", null], [/drain/i, "drainage_maintenance_score_1_5", "drain_upkeep"], [/flood|water gate/i, "flooding_days", "flooding"],
+    [/potassium|leaf k\b|\bmop\b/i, "leaf_k_pct", "leaf_k"], [/magnesium|leaf mg|kieserite/i, "leaf_mg_pct", "leaf_mg"], [/nitrogen|leaf n\b/i, "leaf_n_pct", null],
+    [/fertili/i, "fertilizer_total_kg_ha", null], [/moist|wet/i, "soil_moisture_pct", null], [/road|path/i, null, "road_access"],
+    [/harvest round|round|interval/i, null, "harvest_round"], [/ganoderma/i, null, "ganoderma"], [/bagworm/i, null, "bagworm"], [/weed/i, null, "weeds"], [/missing|supply/i, null, "missing_palms"],
+  ];
+  function whatIf(D, S, q, b) {
+    const o = optimal(D, b);
+    const picked = WHATIF.filter(([re]) => re.test(q));
+    if (!picked.length) return null;
+    let gain = 0; const lines = [];
+    for (const [, fk, lk] of picked) {
+      const f = o && fk && o.factors.find((x) => x.key === fk);
+      const lv = lk ? b.levers[lk] || 0 : 0;
+      let g = 0, how = "";
+      const ph = fk === "soil_ph" && q.match(/ph\D{0,12}(\d(?:\.\d+)?)/i);
+      const rel = ph && (D.relations || []).find((r) => r.key === "soil_ph");
+      if (rel && b.signals.soil_ph != null) {  // a pH value was given: compare the yield in its range with the block's range now
+        const at = (v) => rel.bins.find((x) => v >= x.lo && v <= x.hi) || rel.bins.reduce((a, x) => (Math.abs((x.lo + x.hi) / 2 - v) < Math.abs((a.lo + a.hi) / 2 - v) ? x : a));
+        g = Math.max(0, at(+ph[1]).gap - at(b.signals.soil_ph).gap); how = `soil pH ${fmt.n(b.signals.soil_ph, 1)} → ${ph[1]}`;
+      } else if (f || lv) { g = Math.max(f ? f.gain : 0, lv); how = f ? `${f.label.toLowerCase()} ${optVal(f, f.now)} → ${optTarget(f)}` : LEVERS[lk].issue.toLowerCase() + " fixed"; }
+      else how = `${fk ? (optMeta(D, fk) || { label: fk }).label.toLowerCase() : LEVERS[lk].issue.toLowerCase()}: already fine in this block, no gain`;
+      gain += g; lines.push(how.endsWith("no gain") ? `- ${how}` : `- ${how}: +${fmt.n(g, 2)} t/ha/yr`);
+    }
+    const cap = o ? Math.max(0, o.max - o.now) : b.all_levers || gain;
+    gain = Math.min(gain, cap);
+    return { text: `**What if, for ${b.id}:** yield ${fmt.n(b.yield, 1)} → about **${fmt.n(b.yield + gain, 1)} t/ha/yr** (+${fmt.n(gain, 1)}), about **${fmt.rm(gain * b.area * S.price)} a year** on ${fmt.n(b.area, 1)} ha.\n\n` +
+      lines.join("\n") + `\n\nThe separate effects are added, then capped at what the best blocks of this age reach (${fmt.n(o ? o.max : b.yield + gain, 1)} t/ha/yr), so nothing is counted twice. A simple estimate from your data; prove it on a trial block first.`,
+      chart: "block", block: b.id, topic: "whatif" };
+  }
+
+  const findEstate = (D, q) => D.estates.find((e) => q.toLowerCase().includes(e.estate_name.toLowerCase().replace(" estate", "")));
+
   function answer(D, S, q) {
+    const qid = (q.match(/EST\d{3}-D\d{2}-B\d{2}/i) || [])[0];
+    const qb = qid && D.blocks.find((x) => x.id === qid.toUpperCase());
+    if (qid && /what if|if we|suppose|simulat/i.test(q)) {
+      const sim = window.PYSIM && PYSIM.answer ? PYSIM.answer(q) : null;  // Jing Ying's simulator, when it is loaded
+      if (sim) return typeof sim === "string" ? { text: sim, chart: "block", block: qb && qb.id, topic: "whatif" } : sim;
+      const w = qb && whatIf(D, S, q, qb);
+      if (w) return w;
+    }
+    if (qb && /\bmax|best (condition|scenario|range)|optimal|optimum|ideal|potential|maximi|highest/i.test(q)) { const r = bestScenario(D, qb, S.price); if (r) return r; }
+    if (qb && /\bwhy\b|\blow\b|reason|cause|behind|poor|under-?perform/i.test(q)) return whyBlock(D, qb, S.price);
+    if (!qid && /\bmax(imum)? yield|best (condition|scenario)|optimal|optimum condition|ideal condition/i.test(q) && !findEstate(D, q)) { const r = bestOverall(D, S); if (r) return r; }
+    if (!qid && has(q, "lose", "losing", "lost") && has(q, "money", "rm", "most", "value", "ringgit")) return lostMoney(D, S);
+    if (!qid && has(q, "drop", "fell", "fall", "decline", "went down", "lower") && has(q, "this cycle", "last cycle", "latest cycle", "why did", "why has") && !has(q, "next")) { const r = cycleDrop(D, S); if (r) return r; }
     if (has(q, "brief", "summar", "overview", "this cycle", "needs me", "what needs", "headline", "good morning")) {
       const c = briefing(D, S);
       return { text: c.map((x) => `**${x.title}:** ${x.head}. ${x.body}`).join("\n\n"), chart: "levers" };
@@ -210,12 +411,14 @@
     if (id) {
       const b = D.blocks.find((x) => x.id === id.toUpperCase());
       if (!b) return { text: `I could not find block ${id.toUpperCase()}. Block IDs look like EST005-D08-B01.` };
-      return { text: blockStory(b, S.price), chart: "block", block: b.id };
+      const o = optimal(D, b);
+      return { text: blockStory(b, S.price) + (o && o.max - o.now >= 0.05 ? `\n- **Max possible:** about ${fmt.n(o.max, 1)} t/ha/yr with its best conditions (${o.factors.slice(0, 2).map((f) => f.label.toLowerCase()).join(", ")} first).` : ""), chart: "block", block: b.id, topic: "block" };
     }
     const rt = relTopic(q);
-    if (rt) { const r = relAnswer(D, S, q, rt); if (r) return r; }
+    if (rt) { const fe = findEstate(D, q); const r = relAnswer(D, fe ? scope(D, fe.estate_name, S.price) : S, q, rt); if (r) return fe ? { ...r, text: `**${fe.estate_name}:**\n\n` + r.text } : r; }
     if (has(q, "lag", "earlier cycle", "previous cycle", "cycles ago") && has(q, "yield", "affect", "effect")) return { text: lagText(D), chart: "rel_rainfall_prior_90d_mm" };
-    const est = D.estates.find((e) => q.toLowerCase().includes(e.estate_name.toLowerCase().replace(" estate", "")));
+    const est = findEstate(D, q);
+    if (est) { const r = estateAnswer(D, S, est.estate_name, S.price); if (r) return r; }
     if (est) {
       const e = S.estates.find((x) => x.estate === est.estate_name) || scope(D, est.estate_name, S.price).estates[0];
       const top = D.blocks.filter((b) => b.estate === est.estate_name).sort((a, b) => a.rank - b.rank).slice(0, 3);
@@ -265,7 +468,7 @@
     if (has(q, "hello", "hi", "help", "what can")) {
       return { text: "I answer questions about the yield results: estates, blocks (e.g. EST005-D08-B01), risk next cycle, what to fix first and its value, fertilizer, pests, harvest rounds, forecast accuracy, and field conditions such as soil pH, rainfall, soil moisture and flooding, with agronomy references." };
     }
-    return { text: `Here is the summary for the blocks in view: average yield ${fmt.n(S.yield, 1)} t/ha/yr (${fmt.signed(S.vs_peers)} vs age peers), ${S.high} high-risk blocks next cycle, and ${fmt.rm(S.totalRM)} a year at stake.\n\nTry asking about an estate, a block ID, risk, what to fix first, fertilizer or pests.`, chart: "estates" };
+    return { text: `Here is the summary for the blocks in view: average yield ${fmt.n(S.yield, 1)} t/ha/yr (${fmt.signed(S.vs_peers)} vs age peers), ${S.high} high-risk blocks next cycle, and ${fmt.rm(S.totalRM)} a year at stake.\n\nTry asking about an estate, a block ID, risk, what to fix first, fertilizer or pests.`, chart: "estates", fallback: true };
   }
 
   function accuracy(D) {
@@ -319,6 +522,15 @@
     const id = (q.match(/EST\d{3}-D\d{2}-B\d{2}/i) || [])[0];
     const b = id && D.blocks.find((x) => x.id === id.toUpperCase());
     if (b) lines.push("Block asked about: " + blockStory(b, S.price).replace(/\*\*/g, "") + " Signals: " + JSON.stringify(b.signals) + " History t/ha/yr by cycle: " + b.history.join(", "));
+    if (D.optimal) {
+      lines.push("Best conditions (range with the highest yield vs age peers; use these as targets, never invent others): " + D.optimal.factors.map((f) => `${f.label} ${optTarget(f)} (${fmt.signed(f.best_gap)} vs peers, n${f.best_n})`).join("; ") + ". " + D.optimal.cap_rule);
+      const o = b && optimal(D, b);
+      if (o) lines.push(`Best scenario for ${b.id}: now ${o.now} t/ha/yr, max ${o.max} t/ha/yr (+${fmt.n(o.max - o.now, 2)} = ${fmt.rm((o.max - o.now) * b.area * S.price)} a year on ${b.area} ha). Conditions (factor, now, target, gain t/ha/yr, gap vs best range): ` +
+        o.factors.map((f) => `${f.label}, ${optVal(f, f.now)}, ${optTarget(f)}, +${f.gain}, ${f.gap}`).join("; ") + ". For 'max yield' or 'why low' questions answer with this ranked list, then steps and sources.");
+      const fe = findEstate(D, q);
+      if (fe) { const e = estateAnswer(D, S, fe.estate_name, S.price); if (e) lines.push(`Estate asked about (${fe.estate_name}): ` + e.text.replace(/\*\*/g, "").replace(/\n+/g, " ")); }
+    }
+    if (D.forecast_why && b && D.forecast_why[b.id]) lines.push(`Forecast drivers for ${b.id}: ` + JSON.stringify(D.forecast_why[b.id]));
     return lines.join("\n");
   }
 
@@ -382,10 +594,24 @@
   }
 
   /* Follow-up questions to offer after an answer, by topic. */
-  function followUps(q, chart, D, S) {
+  function followUps(q, chart, D, S, topic) {
     const top = S.ranked[0] ? S.ranked[0].id : "EST005-D08-B01";
     const w = S.warnings[0] ? S.warnings[0].id : top;
     const worst = S.estates[0] ? S.estates[0].estate.replace(" Estate", "") : "Sepakau 2";
+    const id = ((q.match(/EST\d{3}-D\d{2}-B\d{2}/i) || [])[0] || top).toUpperCase();
+    const fe = findEstate(D, q);
+    const qb = D.blocks.find((b) => b.id === id);
+    const en = fe ? fe.estate_name.replace(" Estate", "") : (/EST\d{3}-D/i.test(q) && qb ? qb.estate.replace(" Estate", "") : worst);
+    const byTopic = {
+      best: [`Why is ${id} low?`, `What if we fix drains in ${id}?`, `What should ${en} fix first?`],
+      why: [`What conditions give max yield for ${id}?`, `What if pH is 5.0 in ${id}?`, "Which blocks lose the most money?"],
+      whatif: [`What conditions give max yield for ${id}?`, `Why is ${id} low?`],
+      block: [`What conditions give max yield for ${id}?`, `Why is ${id} low?`],
+      estate: [`Best soil pH for ${en} estate?`, `Why is ${(D.blocks.filter((b) => !fe || b.estate === fe.estate_name).sort((a, b) => a.rank - b.rank)[0] || { id: top }).id} low?`, "Which blocks lose the most money?"],
+      money: [`Why is ${top} low?`, `What conditions give max yield for ${top}?`],
+      drop: ["Which blocks will under-perform next cycle?", "Does rainfall affect yield in later cycles?"],
+    };
+    if (topic && byTopic[topic]) return byTopic[topic].filter((x) => x.toLowerCase() !== q.toLowerCase()).slice(0, 3);
     const by = {
       estates: [`What should ${worst} fix first?`, "Which blocks will under-perform next cycle?"],
       risk: [`Tell me about ${w}`, "What should we fix first, and what is it worth?"],
@@ -407,5 +633,6 @@
     return m ? { text: text.slice(0, m.index).trim(), chart: m[1].toLowerCase() } : { text, chart: null };
   }
 
-  window.PY = { LEVERS, fmt, scope, briefing, simulate, answer, SUGGESTED, askGemini, askGeminiStream, followUps, splitChart, blockStory, nextCycleLabel, wavg };
+  window.PY = { LEVERS, fmt, scope, briefing, simulate, answer, SUGGESTED, askGemini, askGeminiStream, followUps, splitChart, blockStory, nextCycleLabel, wavg,
+    optimal, bestScenario, whyBlock, estateAnswer, optVal, optTarget, findEstate };
 })();

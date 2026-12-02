@@ -96,3 +96,10 @@ def test_claude_provider_with_fake_client():
             messages = Messages
 
     assert ai.ClaudeProvider("k", client=Client()).ask("Q?", "FACTS") == "Claude answer."
+
+
+def test_workbench_ai_knows_ph_rainfall_and_best_conditions(view):
+    from core.insights import ai_context
+    ctx = ai_context(view, "What conditions give max yield for EST001-D01-B01?")
+    for fact in ("Soil pH", "Rainfall in the 90 days before harvest", "RAIN LAGS", "BEST CONDITIONS", "BEST SCENARIO EST001-D01-B01"):
+        assert fact in ctx, fact

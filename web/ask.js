@@ -4,33 +4,20 @@
   const html = htm.bind(React.createElement);
   const { fmt } = PY;
 
-  const STARTERS = {
-    manager: [
+  /* One set of starter questions for everyone (no roles). The block in the examples is the top block on the action plan. */
+  const starters = (S) => {
+    const top = (S.ranked[0] || { id: "EST001-D01-B01" }).id;
+    const est = (S.estates[0] || { estate: "Telong Estate" }).estate.replace(" Estate", "");
+    return [
       ["☀", "Brief me on this cycle", "Problem, cause, action and value"],
+      ["🎯", `What conditions give max yield for ${top}?`, "Best scenario: targets, gain in t/ha and RM"],
+      ["🔍", `Why is ${top} low?`, "Causes ranked, with proof from your data"],
+      ["💰", "Which blocks lose the most money?", "Where the ringgit is lost"],
       ["⚠", "Which blocks will under-perform next cycle?", "Early warnings before the harvest"],
-      ["✓", "What should we fix first, and what is it worth?", "Ranked actions in RM"],
-      ["⌖", "Which estate needs the most attention?", "Estates against age peers"],
-      ["🧪", "What is the best soil pH for our blocks?", "Your data plus agronomy references"],
-      ["🔎", "Tell me about EST005-D08-B01", "One block's full story"]],
-    agronomist: [
-      ["🧪", "What is the best soil pH for our blocks?", "Your data plus agronomy references"],
+      ["🧪", `Best soil pH for ${est} estate?`, "Your data plus agronomy references"],
       ["🌧", "How does rainfall affect yield, including earlier cycles?", "Rain, drought and delayed effects"],
-      ["🌱", "Is fertilizer working?", "Leaf nutrients and feeding"],
-      ["🐛", "Which pest treatments work best?", "Ganoderma and bagworm"],
-      ["◈", "Why does yield differ between blocks?", "The main drivers"],
-      ["⚠", "Which blocks will under-perform next cycle?", "Early warnings before the harvest"],
-      ["📋", "What are my tasks?", "Agronomy work orders"],
-      ["🔎", "Tell me about EST005-D08-B01", "One block's full story"]],
-    field: [
-      ["📋", "What are my tasks today?", "Your team's work orders"],
-      ["🔎", "Tell me about EST005-D08-B01", "Why this block needs work"],
-      ["🛠", "How do we fix poor road access?", "What the action involves"],
-      ["⏱", "Why does the harvest round matter?", "7 to 10 days, and why"]],
-    admin: [
-      ["◎", "How accurate is the forecast?", "Model checks on unseen blocks"],
-      ["☀", "Brief me on this cycle", "Problem, cause, action and value"],
-      ["📋", "What work orders are open?", "Usage of the action plan"],
-      ["⌖", "Which estate needs the most attention?", "Estates against age peers"]],
+      ["📋", "What are my tasks?", "Open work orders"],
+    ];
   };
 
   const greeting = () => { const h = new Date().getHours(); return h < 12 ? "Good morning" : h < 18 ? "Good afternoon" : "Good evening"; };
@@ -74,6 +61,15 @@
       (mine.length > 6 ? `\n\n…and ${mine.length - 6} more.` : ""), chart: "tasks" };
   }
 
+  /* The blocks and estates a chat is about, so chats can be found by block and exported (3.5). */
+  function tags(msgs, D) {
+    const text = msgs.map((m) => m.text || "").join(" ") + " " + msgs.map((m) => m.block || "").join(" ");
+    const blocks = [...new Set((text.toUpperCase().match(/EST\d{3}-D\d{2}-B\d{2}/g) || []))].filter((id) => D.blocks.some((b) => b.id === id)).slice(0, 12);
+    const named = D.estates.filter((e) => msgs.some((m) => m.role === "user" && (m.text || "").toLowerCase().includes(e.estate_name.toLowerCase().replace(" estate", "")))).map((e) => e.estate_name);
+    const estates = [...new Set([...named, ...blocks.map((id) => D.blocks.find((b) => b.id === id).estate)])];
+    return { blocks, estates, block: blocks[0] || "", estate: estates[0] || "" };
+  }
+
   function Ask({ D, S, ctx, chatId }) {
     const { Md, ChartCard, CHARTS } = window.PYUI;
     const saved = chatId && ctx.chats.find((c) => c.id === chatId);
@@ -87,7 +83,7 @@
     useEffect(() => {
       if (!msgs.length || busy) return;
       const title = (msgs.find((m) => m.role === "user") || {}).text || "Chat";
-      ctx.saveChat({ id: idRef.current, title: title.slice(0, 60), msgs: msgs.slice(-40), at: Date.now() });
+      ctx.saveChat({ id: idRef.current, title: title.slice(0, 60), msgs: msgs.slice(-40), at: Date.now(), ...tags(msgs, D) });
     }, [msgs, busy]);
 
     const patchLast = (p) => setMsgs((ms) => { const n = ms.slice(); n[n.length - 1] = { ...n[n.length - 1], ...p }; return n; });
@@ -105,7 +101,7 @@
       setBusy(true);
       const local = /\b(tasks?|work orders?|to do today)\b/i.test(q) && !/\bEST\d{3}/i.test(q) ? tasksAnswer(ctx) : PY.answer(D, S, q);
       const finish = (text, chart, block, src) => {
-        patchLast({ text, chart, block, src, streaming: false, follow: PY.followUps(q, chart, D, S) });
+        patchLast({ text, chart, block, src, streaming: false, follow: PY.followUps(q, chart, D, S, local.topic) });
         setBusy(false);
       };
       const id = (q.match(/EST\d{3}-D\d{2}-B\d{2}/i) || [])[0];
@@ -135,7 +131,7 @@
         <h1>${greeting()}, ${ctx.user.name.split(" ")[0]}</h1>
         <p class="hero-sub">${ai ? "What would you like to know about your plantation today?" : "Ask a question about your plantation's yield."} ${ctx.estate ? html`<b>${ctx.estate}</b>` : `${S.blocks.length} blocks, ${S.estates.length} estates`}.</p>
         <${Composer} big=${true} onSend=${send} busy=${busy} ai=${ai} hasKey=${!!ctx.key} autoFocus=${true} canSet=${ctx.allowed("settings")} />
-        <div class="starters">${(STARTERS[ctx.role] || STARTERS.manager).map(([i, q, d]) => html`<button class="starter" key=${q} onClick=${() => send(q)}><span class="i">${i}</span><b>${q}</b><span>${d}</span></button>`)}</div>
+        <div class="starters">${starters(S).map(([i, q, d]) => html`<button class="starter" key=${q} onClick=${() => send(q)}><span class="i">${i}</span><b>${q}</b><span>${d}</span></button>`)}</div>
         <div class="glance-head small muted">This cycle at a glance</div>
         <div class="glance">${[
           ["dashboard", "#/dashboard", fmt.rm(S.totalRM), "a year at stake", ""],

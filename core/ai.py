@@ -30,6 +30,40 @@ RESULTS brief:
 GEMINI_FALLBACK_MODELS = ["gemini-flash-lite-latest", "gemini-flash-latest", "gemini-2.5-flash"]
 
 
+CONDITIONS = [("soil_ph", "Soil pH", None), ("rainfall_prior_90d_mm", "Rainfall in the 90 days before harvest (mm)", None),
+              ("rainfall_cycle_mm", "Rainfall during the harvest cycle (mm)", None),
+              ("water_deficit_prior_90d_mm", "Water deficit in the 90 days before harvest (mm)", [0, 0.5, 25, 1000]),
+              ("soil_moisture_pct", "Soil moisture (%)", None), ("flooding_days", "Flooding days", [0, 1.5, 2.5, 100])]
+
+
+def conditions_brief(df, question=""):
+    """Field conditions vs yield, rain lags and best conditions per block: the same facts the PalmYield web chatbot uses."""
+    import re
+
+    import pandas as pd
+
+    from core import optimal as O
+    lines = ["FIELD CONDITIONS vs YIELD (each range: values, block-cycles, mean t/ha/yr vs age peers):"]
+    for col, label, bins in CONDITIONS:
+        if col in df:
+            t, _ = O.bin_table(df, col, bins)
+            best = t.loc[t.gap.idxmax()]
+            lines.append(f"- {label}: " + ", ".join(f"{r.lo:g}-{r.hi:g} n{r.n} {r.gap:+.2f}" for r in t.itertuples()) + f" (best {best.lo:g}-{best.hi:g})")
+    if {"block_id", "harvest_cycle_no", "rainfall_cycle_mm"} <= set(df.columns):
+        s = df.sort_values(["block_id", "harvest_cycle_no"])
+        lags = [s.groupby("block_id").rainfall_cycle_mm.shift(k).corr(s.yield_vs_age_peers, method="spearman") for k in range(4)]
+        lines.append("RAIN LAGS (Spearman rho of yield vs rainfall 0-3 harvest cycles earlier): " + ", ".join(f"lag {k}: {v:.3f}" for k, v in enumerate(lags) if pd.notna(v)) +
+                     f". The data covers {df.harvest_cycle_no.nunique()} short cycles, so effects 10-24 months later cannot be measured yet; about 2 years of data are needed.")
+    opt = O.optimal_conditions(df)
+    lines.append("BEST CONDITIONS:\n" + O.summary(opt))
+    for bid in sorted(set(re.findall(r"EST\d{3}-D\d{2}-B\d{2}", question.upper())))[:3]:
+        o = opt["blocks"].get(bid)
+        if o:
+            lines.append(f"BEST SCENARIO {bid}: now {o['now']} t/ha/yr, max {o['max']} t/ha/yr; conditions (factor, now, gain t/ha/yr): " +
+                         "; ".join(f"{k} {now} +{gain}" for k, now, gain, _ in o["f"]))
+    return "\n".join(lines)
+
+
 class AIError(Exception):
     """The AI service could not answer (no key, limit reached, network, or refusal)."""
 

@@ -24,6 +24,7 @@ sys.path.insert(0, str(ROOT / "web"))
 from model import CONDITIONS, LABELS, LEVERS, design_matrix, load_driver_model  # noqa: E402
 from prepare import RAW as RAW_SAMPLE, load_raw, quality_checks, required_columns  # noqa: E402
 from core import connectors as CN  # noqa: E402
+from core import import_map as IM  # noqa: E402
 from core import insights as I  # noqa: E402
 from core import publish as PUB  # noqa: E402
 from core.connectors import SAP_CONFIG, SapConnector  # noqa: E402
@@ -893,8 +894,35 @@ def file_source(req):
     elif st.session_state.get("use_sample"):
         path = RAW_SAMPLE
         st.caption(f"Using the sample file: {RAW_SAMPLE.name}")
+    if path is not None and path != RAW_SAMPLE:
+        path = mapping_step(path, req)
     ready, why = check_upload(path, req) if path is not None else (False, "")
     run_step(path, ready, why, "run_pipeline", "File", up.name if up is not None else "sample file (your own run)")
+
+
+def mapping_step(path, req):
+    """Third-party files: rename their columns to ours with a mapping file, and show what is missing or looks wrong."""
+    with st.expander("Data from another provider? Match their column names to ours", expanded=bool(st.session_state.get("map_file"))):
+        st.caption("Fill in the mapping template once per provider: their column name next to each PalmYield column (leave it blank "
+                   "where the name already matches). Then every file from that provider loads with no code changes.")
+        st.download_button("Download the mapping template", IM.TEMPLATE.read_bytes(), "mapping_template.csv", "text/csv", key="map_tpl")
+        mf = st.file_uploader("Filled-in mapping file (CSV)", type=["csv"], key="map_file")
+        if mf is None:
+            return path
+        try:
+            mapping = IM.load_mapping(mf)
+            theirs = pd.read_csv(path, encoding="utf-8-sig", dtype=str, keep_default_na=False, na_values=[""])
+            ours, info = IM.map_columns(theirs, mapping, req)
+        except Exception as e:  # noqa: BLE001
+            st.error(f"The mapping could not be applied: {e}")
+            return path
+        st.markdown(f"Renamed **{len(info['renamed'])}** columns" + (f"; **{len(info['not_found'])}** mapped columns are not in the file "
+                    f"({', '.join(info['not_found'][:6])})" if info["not_found"] else "") + (f"; {len(info['extra'])} extra columns are ignored." if info["extra"] else "."))
+        rep = IM.check_report(ours, req)
+        st.dataframe(rep, hide_index=True, use_container_width=True)
+        out = path.with_name(path.stem + "_mapped.csv")
+        ours.to_csv(out, index=False)
+        return out
 
 
 def database_source(req):

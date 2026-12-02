@@ -2,7 +2,7 @@
    App files and data: network first, cached copy when offline.
    Libraries and fonts from CDNs: cache first (they are versioned). */
 const CACHE = "palmyield-v13";
-const SHELL = ["./", "index.html", "styles.css?v=13", "knowledge.js?v=13", "engine.js?v=13", "ask.js?v=13", "app.js?v=13", "data/app.json?v=13", "icon.svg", "icon-192.png", "manifest.webmanifest"];
+const SHELL = ["./", "index.html", "styles.css?v=13", "knowledge.js?v=13", "engine.js?v=13", "opt.js?v=13", "ask.js?v=13", "app.js?v=13", "data/app.json?v=13", "icon.svg", "icon-192.png", "manifest.webmanifest"];
 
 self.addEventListener("install", (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));

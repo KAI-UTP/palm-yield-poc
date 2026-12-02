@@ -429,6 +429,7 @@
           ${lev.length ? html`<div class="list">${lev.map(([k, v]) => html`<div class="li" key=${k}><div class="main-t"><b>${LEVERS[k].issue}</b><span>${(D.levers.find((l) => l.lever === k) || {}).action}</span></div><div class="amt">${fmt.n(v, 2)} t/ha<div class="small muted">${fmt.rm(v * b.area * S.price)}/yr</div></div></div>`)}</div>` : html`<p class="muted">No controllable lever; this block's yield follows its age.</p>`}
         </div>
       </div>
+      ${window.PYOPT && html`<div style=${{ marginTop: 16 }}>${PYOPT.card(b, D)}</div>`}
       <div class="card" style=${{ marginTop: 16 }}><h2>Field signals, latest cycle</h2><p class="small muted" style=${{ marginBottom: 8 }}>Against good-practice references. Red marks what is holding this block back.</p>
         <div class="table-wrap"><table class="t"><thead><tr><th>Signal</th><th class="num">This block</th><th>Reference</th><th>Status</th></tr></thead><tbody>
         ${checks.map(([n, v, ok, ref]) => html`<tr key=${n}><td>${n}</td><td class="num"><b>${v}</b></td><td class="small muted">${ref}</td><td>${ok ? html`<span class="risk Low">OK</span>` : html`<span class="risk High">Check</span>`}</td></tr>`)}</tbody></table></div></div>
@@ -623,25 +624,40 @@
   const ago = (t) => { const m = Math.round((Date.now() - t) / 60000); return m < 1 ? "just now" : m < 60 ? m + " min ago" : m < 1440 ? Math.round(m / 60) + " h ago" : Math.round(m / 1440) + " days ago"; };
   const byStar = (list) => [...list].sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) || (b.at || 0) - (a.at || 0));
 
+  /* All chats as CSV, one row per question and answer (3.5, Li Kai). */
+  function exportChats(chats) {
+    const cell = (v) => `"${String(v == null ? "" : v).replace(/"/g, '""')}"`;
+    const rows = [["chat_id", "chat_title", "estates", "blocks", "last_message", "question", "answer"]];
+    chats.forEach((c) => (c.msgs || []).forEach((m, i, ms) => { if (m.role === "user") rows.push([c.id, c.title, (c.estates || []).join("; "), (c.blocks || []).join("; "),
+      new Date(c.at || 0).toISOString(), m.text, ((ms[i + 1] || {}).text || "").replace(/\*\*/g, "")]); }));
+    const url = URL.createObjectURL(new Blob(["\ufeff" + rows.map((r) => r.map(cell).join(",")).join("\r\n")], { type: "text/csv" }));
+    const a = Object.assign(document.createElement("a"), { href: url, download: `palmyield_chats_${new Date().toISOString().slice(0, 10)}.csv` });
+    document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
   function Chats({ ctx }) {
-    const [q, setQ] = useState(""); const [sel, setSel] = useState([]);
+    const [q, setQ] = useState(""); const [sel, setSel] = useState([]); const [est, setEst] = useState("");
     const words = q.trim().toLowerCase();
-    const list = byStar(ctx.chats).filter((c) => !words || (c.title + " " + (c.msgs || []).filter((m) => m.role === "user").map((m) => m.text || "").join(" ")).toLowerCase().includes(words));
+    const estates = [...new Set(ctx.chats.flatMap((c) => c.estates || []))].sort();
+    const list = byStar(ctx.chats).filter((c) => (!est || (c.estates || []).includes(est)) && (!words || (c.title + " " + (c.blocks || []).join(" ") + " " + (c.estates || []).join(" ") + " " +
+      (c.msgs || []).filter((m) => m.role === "user").map((m) => m.text || "").join(" ")).toLowerCase().includes(words)));
     const picked = sel.filter((id) => list.some((c) => c.id === id));
     const allOn = list.length > 0 && picked.length === list.length;
     const toggle = (id) => setSel((x) => (x.includes(id) ? x.filter((y) => y !== id) : [...x, id]));
     return html`<div>
       <${Head} eyebrow="Ask PalmYield" title="Your chat history" sub=${`${ctx.chats.length} chat${ctx.chats.length === 1 ? "" : "s"} · only you can see your chats`}>
-        <button class="btn sm primary" onClick=${ctx.newChat}>＋ New chat</button>
+        <button class="btn sm" disabled=${!ctx.chats.length} onClick=${() => exportChats(byStar(ctx.chats))}>⇩ Export CSV</button><button class="btn sm primary" onClick=${ctx.newChat}>＋ New chat</button>
       </${Head}>
       <div class="card">
-        <input class="chat-search" type="search" placeholder="Search your chats…" value=${q} onInput=${(e) => setQ(e.target.value)} aria-label="Search chats" />
+        <div class="row chat-filters"><input class="chat-search" type="search" placeholder="Search by words or block ID, e.g. EST001-D01-B01…" value=${q} onInput=${(e) => setQ(e.target.value)} aria-label="Search chats" />
+          ${estates.length > 0 && html`<select class="chat-est" value=${est} onChange=${(e) => setEst(e.target.value)} aria-label="Filter by estate"><option value="">All estates</option>${estates.map((e) => html`<option key=${e} value=${e}>${e}</option>`)}</select>`}</div>
         ${list.length > 0 && html`<div class="row chats-bar"><label class="small"><input type="checkbox" checked=${allOn} onChange=${() => setSel(allOn ? [] : list.map((c) => c.id))} /> Select all</label>
           ${picked.length > 0 && html`<span class="small muted">${picked.length} selected</span><button class="btn sm danger" onClick=${() => ctx.askDelete(picked)}>🗑 Delete selected</button><button class="btn sm" onClick=${() => setSel([])}>Cancel</button>`}</div>`}
         ${!list.length ? html`<p class="muted" style=${{ padding: "18px 4px" }}>${words ? "No chats match your search." : "No chats yet. Ask PalmYield a question to start one."}</p>`
           : html`<div class="chat-list">${list.map((c) => html`<div key=${c.id} class=${"chat-item" + (picked.includes(c.id) ? " sel" : "")}>
             <input type="checkbox" checked=${picked.includes(c.id)} onChange=${() => toggle(c.id)} aria-label=${"Select " + c.title} />
-            <a href=${"#/chat/" + c.id}><b>${c.pinned ? "★ " : ""}${c.title}</b><span class="small muted">${(c.msgs || []).filter((m) => m.role === "user").length} question(s) · last message ${ago(c.at || 0)}</span></a>
+            <a href=${"#/chat/" + c.id}><b>${c.pinned ? "★ " : ""}${c.title}</b><span class="small muted">${(c.msgs || []).filter((m) => m.role === "user").length} question(s) · last message ${ago(c.at || 0)}</span>
+              ${(c.blocks || []).length + (c.estates || []).length > 0 && html`<span class="chat-tags">${[...(c.estates || []).map((e) => e.replace(" Estate", "")), ...(c.blocks || []).slice(0, 4)].map((t) => html`<em key=${t}>${t}</em>`)}</span>`}</a>
             <button class="btn sm" title=${c.pinned ? "Unstar" : "Star"} aria-label=${c.pinned ? "Unstar" : "Star"} onClick=${() => ctx.starChat(c.id)}>${c.pinned ? "★" : "☆"}</button>
             <button class="btn sm" title="Rename" aria-label="Rename" onClick=${() => ctx.askRename(c)}>✎</button>
             <button class="btn sm" title="Delete" aria-label="Delete" onClick=${() => ctx.askDelete([c.id])}>🗑</button></div>`)}</div>`}

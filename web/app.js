@@ -16,23 +16,9 @@
     return [v, set];
   }
 
-  const ROLES = {
-    manager: { name: "Aina Rahman", role: "Estate manager", initials: "AR", teams: null,
-      does: "Decides and assigns: briefing, early warnings, action plan, simulator",
-      pages: ["home", "dashboard", "warnings", "actions", "map", "block", "simulator"] },
-    agronomist: { name: "Daniel Wong", role: "Agronomist", initials: "DW", teams: ["Agronomist"],
-      does: "Finds the causes: patterns, nutrients and pests; runs agronomy tasks",
-      pages: ["home", "tasks", "warnings", "map", "block", "insights", "simulator"] },
-    field: { name: "Hafiz Osman", role: "Field supervisor", initials: "HO", teams: ["Harvest team", "Field assistant", "Maintenance team"],
-      does: "Carries out work orders in the field, on a phone",
-      pages: ["home", "tasks", "block"] },
-    admin: { name: "Siti Hassan", role: "Administrator", initials: "SH", teams: null,
-      does: "Runs the system: data, models, access, AI key and usage",
-      pages: ["home", "dashboard", "system", "access", "settings"] },
-  };
-  const PAGE_NAMES = [["home", "Ask PalmYield"], ["dashboard", "Dashboard"], ["warnings", "Early warnings"], ["actions", "Action plan"],
-    ["tasks", "My tasks"], ["map", "Block map"], ["block", "Block profile"], ["simulator", "What-if simulator"], ["insights", "Why yield differs"],
-    ["system", "Data and system"], ["access", "Access"], ["settings", "Settings"]];
+  /* One access level for everyone (client: no separate role permissions). The name is used on work orders and the change log. */
+  const initialsOf = (name) => (name || "").split(/\s+/).filter(Boolean).slice(0, 2).map((w) => w[0].toUpperCase()).join("") || "PY";
+  const makeUser = (name) => ({ name: name || "Team", role: "PalmYield team", initials: initialsOf(name || "Palm Yield"), teams: null });
   const ownerFor = (action) => /ganoderma|bagworm|potassium|kieserite|leaf/i.test(action) ? "Agronomist"
     : /harvest/i.test(action) ? "Harvest team" : /road|water gate|drain/i.test(action) ? "Maintenance team" : "Field assistant";
   function seedOrders(D) {
@@ -182,6 +168,24 @@
     a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" })); a.download = name; a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 2000);
   }
+  /* A block's yield lost against its age peers (t a year), its top reason and its potential gain.
+     Uses Li Kai's best-conditions results (D.optimal) when they exist, otherwise the action plan. */
+  const blockLoss = (b) => Math.max(0, (b.peer || 0) - (b.yield || 0)) * (b.area || 0);
+  const relLabel = (D, k) => ((D.relations || []).find((r) => r.key === k) || {}).label || k.replace(/_/g, " ");
+  function blockReason(D, b) {
+    const o = D.optimal && D.optimal[b.id];
+    const f = o && Array.isArray(o.factors) && [...o.factors].filter((x) => x.gain > 0).sort((x, y) => y.gain - x.gain)[0];
+    if (f) return `${relLabel(D, f.key)} ${f.now != null ? fmt.n(f.now, f.now < 10 ? 2 : 0) : ""}, best range ${f.target}: about ${fmt.signed(-f.gain, 1)} t/ha`;
+    const issue = (b.issues || "").split(/[,;]/)[0].trim();
+    return issue || (b.vs_peers < 0 ? "No controllable issue stands out: age and site" : "At or above its age peers");
+  }
+  function blockPotential(D, b) {  // { t: t FFB a year, ha: t/ha/yr, src }
+    const o = D.optimal && D.optimal[b.id];
+    if (o && o.max != null && o.now != null) { const ha = Math.max(0, o.max - o.now); return { ha, t: ha * b.area, src: "best conditions" }; }
+    return { ha: b.gain_ha || 0, t: b.gain_t || 0, src: "first action" };
+  }
+  // Shared pieces for perf.js and log.js (loaded after this file; they read window.PYUI when they draw).
+  Object.assign(window.PYUI, { Chart, Kpi, Head, Risk, download, base, AX, hbar, go, MapView, usePersist, store, blockLoss, blockReason, blockPotential, relLabel });
 
   /* Work order trail: who did what, when; and the field proof (note, photo, location). */
   const when = (iso) => new Date(iso).toLocaleString("en-GB", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
@@ -344,12 +348,14 @@
   }
 
   function MapView({ blocks, mode, onPick, picked }) {
-    const el = useRef(null), map = useRef(null), layer = useRef(null);
+    const el = useRef(null), map = useRef(null), layer = useRef(null), fitted = useRef(null);
     useEffect(() => {
       map.current = L.map(el.current, { scrollWheelZoom: false });
       L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 18, attribution: "© OpenStreetMap contributors" }).addTo(map.current);
       layer.current = L.layerGroup().addTo(map.current);
-      return () => map.current.remove();
+      const ro = new ResizeObserver(() => map.current && map.current.invalidateSize());
+      ro.observe(el.current);
+      return () => { ro.disconnect(); map.current.remove(); };
     }, []);
     useEffect(() => {
       layer.current.clearLayers();
@@ -360,7 +366,10 @@
         L.circleMarker([b.lat, b.lon], { radius: b.id === picked ? 9 : 5.5, color: b.id === picked ? "#12241C" : "#fff", weight: b.id === picked ? 3 : 1, fillColor: color(b), fillOpacity: .9 })
           .bindTooltip(`<b>${b.id}</b><br>${b.estate}<br>${fmt.n(b.yield, 1)} t/ha/yr · risk ${b.risk}`).on("click", () => onPick(b.id)).addTo(layer.current);
       });
-      if (blocks.length) map.current.fitBounds(L.latLngBounds(blocks.map((b) => [b.lat, b.lon])).pad(0.08), { maxZoom: 13 });
+      if (blocks.length && fitted.current !== blocks) {  // refit only when the blocks change, so a click keeps the user's zoom
+        fitted.current = blocks;
+        map.current.fitBounds(L.latLngBounds(blocks.map((b) => [b.lat, b.lon])).pad(0.08), { maxZoom: 13 });
+      }
     }, [blocks, mode, picked]);
     return html`<div class="map" ref=${el}></div>`;
   }
@@ -392,6 +401,45 @@
       </div></div>`;
   }
 
+  /* Home: the block map with the AI chat beside it (on a phone, the map sits above the chat). */
+  const MAP_LEGENDS = { risk: [["#C0392B", "High risk"], ["#C7781F", "Medium"], ["#2E7D4F", "Low"]], gap: [["#C0392B", "< −2 vs peers"], ["#E8A07A", "−2 to 0"], ["#8CCBA3", "0 to +2"], ["#2E7D4F", "> +2"]], value: [["#7A2E0E", "> 60 t/yr"], ["#C7781F", "30–60"], ["#E8B66A", "10–30"], ["#D9D5CA", "< 10"]] };
+  function MapChat({ D, S, ctx, chatKey, chatId }) {
+    const [mode, setMode] = usePersist("homeMapMode", "gap");
+    const [picked, setPicked] = useState(null);
+    const b = picked && D.blocks.find((x) => x.id === picked);
+    const pot = b && blockPotential(D, b);
+    const perf = !!window.PYPERF;
+    return html`<div class="home-split">
+      <section class="home-map" aria-label="Block map">
+        <div class="home-map-bar">
+          <div><b>Block map</b> <span class="small muted">${S.blocks.length} blocks${ctx.estate ? " · " + ctx.estate : ""} · click a block</span></div>
+          <div class="seg">${[["gap", "Yield gap"], ["risk", "Risk"], ["value", "Value"]].map(([k, l]) => html`<button key=${k} class=${mode === k ? "on" : ""} onClick=${() => setMode(k)}>${l}</button>`)}</div>
+        </div>
+        <div class="home-map-box">
+          <${MapView} blocks=${S.blocks} mode=${mode} onPick=${setPicked} picked=${picked} />
+          ${b && html`<div class="map-pop" role="dialog" aria-label=${"Block " + b.id}>
+            <button class="map-pop-x" aria-label="Close" onClick=${() => setPicked(null)}>✕</button>
+            <div class="small muted">${b.estate} · ${b.age_band}</div>
+            <h3>${b.id}</h3>
+            <div class="map-pop-grid">
+              <div><div class="small muted">Gap vs age peers</div><b class=${b.vs_peers < 0 ? "down" : "up"}>${fmt.signed(b.vs_peers)} t/ha/yr</b><div class="small muted">${fmt.n(b.yield, 1)} vs ${fmt.n(b.peer, 1)}</div></div>
+              <div><div class="small muted">Potential gain</div><b class="up">${fmt.rm(pot.t * S.price)}/yr</b><div class="small muted">${fmt.n(pot.t)} t FFB · ${pot.src}</div></div>
+            </div>
+            <p class="small"><b>Top reason:</b> ${blockReason(D, b)}</p>
+            <div class="row">
+              <button class="btn sm dark" onClick=${() => { setPicked(null); ctx.ask(`Why is ${b.id} low, and what gives max yield for this block?`); }}>✦ Ask about it</button>
+              <a class="btn sm" href=${perf ? "#/perf/block/" + b.id : "#/block/" + b.id}>${perf ? "Performance and log" : "Block profile"}</a>
+            </div>
+          </div>`}
+        </div>
+        <div class="legend">${MAP_LEGENDS[mode].map(([c, l]) => html`<span key=${l}><i style=${{ background: c }}></i>${l}</span>`)}<span class="muted">· Synthetic sample data</span></div>
+      </section>
+      <section class="home-chat" aria-label="Ask PalmYield">
+        ${chatId ? html`<${window.PYAsk} key=${"chat" + chatId + chatKey} D=${D} S=${S} ctx=${ctx} chatId=${chatId} />` : html`<${window.PYAsk} key=${"new" + chatKey} D=${D} S=${S} ctx=${ctx} />`}
+      </section>
+    </div>`;
+  }
+
   function Block({ D, S, ctx, id }) {
     const b = D.blocks.find((x) => x.id === (id || "").toUpperCase());
     if (!b) return html`<div class="card"><h2>Block not found</h2><p class="muted">Check the block ID, for example EST005-D08-B01.</p><a class="btn" href="#/home" style=${{ marginTop: 10 }}>Back to Ask PalmYield</a></div>`;
@@ -413,7 +461,7 @@
     ];
     return html`<div>
       <${Head} eyebrow=${`Block profile · rank ${b.rank} of ${D.blocks.length}`} title=${b.id} sub=${`${b.name} · ${b.estate}, ${b.division} · ${b.age_band} (${b.age} years) · ${fmt.n(b.area, 1)} ha · ${b.soil} · ${b.genetic}`}>
-        <${WoButton} b=${b} ctx=${ctx} label="+ Create work order" />${ctx.allowed("simulator") && html`<button class="btn" onClick=${() => go("simulator/" + b.id)}>Simulate fixes</button>`}<button class="btn dark" onClick=${() => ctx.ask(`Why is ${b.id} on the action list, and what should we do first?`)}>✦ Ask about this block</button>
+        <${WoButton} b=${b} ctx=${ctx} label="+ Create work order" />${window.PYPERF && html`<a class="btn" href=${"#/perf/block/" + b.id}>Performance and change log</a>`}${ctx.allowed("simulator") && html`<button class="btn" onClick=${() => go("simulator/" + b.id)}>Simulate fixes</button>`}<button class="btn dark" onClick=${() => ctx.ask(`Why is ${b.id} on the action list, and what should we do first?`)}>✦ Ask about this block</button>
       </${Head}>
       <div class="grid g4" style=${{ marginBottom: 16 }}>
         <${Kpi} label="Yield now" value=${fmt.n(b.yield, 1) + " t/ha"} note=${html`<span class=${b.vs_peers < 0 ? "down" : "up"}>${fmt.signed(b.vs_peers)}</span> vs age peers (${fmt.n(b.peer, 1)})`} />
@@ -510,7 +558,7 @@
           ${D.models.map((m) => html`<tr key=${m.model}><td>${m.model}${m.chosen ? html` <span class="risk Low">chosen</span>` : ""}</td><td class="num">${m.mae}</td><td class="num">${m.r2}</td></tr>`)}</tbody></table></div>
           <${ChartCard} D=${D} S=${null} name="accuracy" height=${220} bare=${true} /></div>
       </div>
-      <div class="card add-src" style=${{ marginTop: 16 }}><div class="card-head"><div><h2>Add a data source</h2><p>New data goes in through the Analytics Workbench, where it is checked and every model re-runs. PalmYield then updates for every role.</p></div>
+      <div class="card add-src" style=${{ marginTop: 16 }}><div class="card-head"><div><h2>Add a data source</h2><p>New data goes in through the Analytics Workbench, where it is checked and every model re-runs. PalmYield then updates for everyone.</p></div>
         <a class="btn primary" href=${STREAMLIT + "data-sources"} target="_blank" rel="noopener">Open Data sources ↗</a></div>
         <div class="grid g3">${[["📄", "Upload a file", "CSV or Excel in the 117-column template"], ["🗄️", "Connect a database", "PostgreSQL, MySQL or SQLite: a table or a read-only SQL query"], ["🔗", "SAP link", "Daily extract from SAP via Datasphere (simulated in this demo)"]].map(([i, t, d]) => html`<a key=${t} class="src-tile" href=${STREAMLIT + "data-sources"} target="_blank" rel="noopener"><span>${i}</span><b>${t}</b><span class="small muted">${d}</span></a>`)}</div></div>
       <div class="grid g2" style=${{ marginTop: 16 }}>
@@ -521,14 +569,15 @@
         <div class="card"><h2>Integration API</h2><p class="small muted" style=${{ marginBottom: 8 }}>The same REST API (FastAPI) serves this app, the AI and other systems such as SAP Analytics Cloud or Power BI.</p>
           <div class="table-wrap"><table class="t"><tbody>${[["GET /summary", "Headline numbers by estate"], ["GET /insights", "Automated findings"], ["GET /actions", "Ranked action plan"], ["GET /forecast", "Next-cycle forecast and range"], ["GET /blocks/{id}", "One block: history, forecast, action"]].map(([e, d]) => html`<tr key=${e}><td><code>${e}</code></td><td class="small">${d}</td></tr>`)}</tbody></table></div></div>
       </div>
-      ${ctx.option === "B" && html`<div class="card" style=${{ marginTop: 16 }}><div class="card-head"><div><h2>AI usage log</h2><p>Who asked the AI what, and when, for cost and governance${ctx.role !== "admin" ? " · administrators only" : ""}</p></div></div>
-        ${ctx.role !== "admin" ? html`<p class="muted">Sign in as the administrator to see the log.</p>` : log.length ? html`<div class="table-wrap scroll" style=${{ maxHeight: 280 }}><table class="t"><thead><tr><th>Time</th><th>User</th><th>Question</th><th>Answered</th></tr></thead><tbody>${[...log].reverse().map((r, i) => html`<tr key=${i}><td class="small">${r.at}</td><td>${r.user}</td><td class="small">${r.q}</td><td>${r.ok ? "Yes" : "No"}</td></tr>`)}</tbody></table></div>` : html`<p class="muted">No AI questions yet on this device.</p>`}</div>`}
+      ${ctx.option === "B" && html`<div class="card" style=${{ marginTop: 16 }}><div class="card-head"><div><h2>AI usage log</h2><p>Who asked the AI what, and when, for cost and governance</p></div></div>
+        ${log.length ? html`<div class="table-wrap scroll" style=${{ maxHeight: 280 }}><table class="t"><thead><tr><th>Time</th><th>User</th><th>Question</th><th>Answered</th></tr></thead><tbody>${[...log].reverse().map((r, i) => html`<tr key=${i}><td class="small">${r.at}</td><td>${r.user}</td><td class="small">${r.q}</td><td>${r.ok ? "Yes" : "No"}</td></tr>`)}</tbody></table></div>` : html`<p class="muted">No AI questions yet on this device.</p>`}</div>`}
     </div>`;
   }
 
   function Tasks({ D, S, ctx }) {
     const [show, setShow] = useState("open");
-    const mine = Object.values(ctx.orders).filter((o) => !ctx.user.teams || ctx.user.teams.includes(o.owner));
+    const [team, setTeam] = usePersist("taskTeam", "");
+    const mine = Object.values(ctx.orders).filter((o) => (!team || o.owner === team) && (!ctx.estate || o.estate === ctx.estate));
     const order = { inprog: 0, todo: 1, done: 2 };
     const rows = mine.filter((o) => show === "all" || (show === "done" ? o.status === "done" : o.status !== "done"))
       .sort((a, b) => order[a.status] - order[b.status] || a.due.localeCompare(b.due));
@@ -536,10 +585,11 @@
     const today = new Date().toISOString().slice(0, 10);
     const [proofFor, setProofFor] = useState(null);
     return html`<div>
-      <${Head} eyebrow=${ctx.user.role} title=${open.length ? `You have ${open.length} open task${open.length > 1 ? "s" : ""}` : "No open tasks"} sub=${`Work orders for ${ctx.user.teams.join(", ").toLowerCase()}. Update the status as you go; the estate manager sees it straight away.`}>
+      <${Head} eyebrow="Work orders" title=${open.length ? `${open.length} open task${open.length > 1 ? "s" : ""}` : "No open tasks"} sub=${`${team ? "Work orders for the " + team.toLowerCase() : "All work orders, every team"}${ctx.estate ? " in " + ctx.estate : ""}. Update the status as you go; everyone sees it straight away.`}>
+        <select class="pick" value=${team} onChange=${(e) => setTeam(e.target.value)} aria-label="Team"><option value="">All teams</option>${OWNERS.map((w) => html`<option key=${w} value=${w}>${w}</option>`)}</select>
         <div class="seg">${[["open", "Open"], ["done", "Done"], ["all", "All"]].map(([k, l]) => html`<button key=${k} class=${show === k ? "on" : ""} onClick=${() => setShow(k)}>${l}</button>`)}</div>
       </${Head}>
-      ${!rows.length && html`<div class="card"><p class="muted">Nothing here. New work orders from the estate manager appear in this list.</p></div>`}
+      ${!rows.length && html`<div class="card"><p class="muted">Nothing here. New work orders appear in this list.</p></div>`}
       <div class="tasks">${rows.map((o) => { const b = D.blocks.find((x) => x.id === o.id) || {}; const late = o.status !== "done" && o.due < today; return html`<div class="task card" key=${o.id}>
         <div class="row" style=${{ justifyContent: "space-between" }}><div><a href=${"#/block/" + o.id}><b>${o.id}</b></a> <span class="muted small">· ${o.estate.replace(" Estate", "")}</span></div><span class=${"status " + o.status}>${STATUS[o.status]}</span></div>
         <h3 style=${{ margin: "8px 0 4px" }}>${o.action}</h3>
@@ -557,28 +607,6 @@
     </div>`;
   }
 
-  function Access({ ctx }) {
-    return html`<div>
-      <${Head} eyebrow="Administrator" title="Access" sub="Each role sees only the pages it needs. In production, roles come from the client's directory; in this demo, the four demo users show them." />
-      <div class="card"><div class="table-wrap"><table class="t"><thead><tr><th>Page</th>${Object.values(ROLES).map((r) => html`<th key=${r.role} style=${{ textAlign: "center" }}>${r.role}</th>`)}</tr></thead><tbody>
-        ${PAGE_NAMES.map(([k, n]) => html`<tr key=${k}><td>${n}</td>${Object.values(ROLES).map((r) => html`<td key=${r.role} style=${{ textAlign: "center" }}>${r.pages.includes(k) ? html`<span class="up">✓</span>` : html`<span class="muted">–</span>`}</td>`)}</tr>`)}
-        <tr><td>Create and assign work orders</td>${Object.entries(ROLES).map(([k, r]) => html`<td key=${k} style=${{ textAlign: "center" }}>${["manager", "agronomist"].includes(k) ? html`<span class="up">✓</span>` : html`<span class="muted">–</span>`}</td>`)}</tr>
-      </tbody></table></div></div>
-      <div class="grid g2" style=${{ marginTop: 16 }}>
-        <div class="card"><h2 style=${{ marginBottom: 8 }}>Users</h2><div class="list">${Object.entries(ROLES).map(([k, r]) => html`<div class="li" key=${k}><span class="avatar">${r.initials}</span><div class="main-t"><b>${r.name} · ${r.role}</b><span>${r.does}</span></div></div>`)}</div></div>
-        <div class="card"><h2 style=${{ marginBottom: 8 }}>How people sign in</h2>
-          <p class="small" style=${{ marginBottom: 8 }}>Company single sign-on (Microsoft Entra ID or SAP Identity Authentication). Roles come from the client's directory groups, so joiners and leavers are handled by IT as usual.</p>
-          <p class="small" style=${{ marginBottom: 8 }}>Every AI question is logged for the administrator, and the AI only sees PalmYield's computed results.</p>
-          <p class="small muted">Demo: sign-in is simulated and no password is stored. Work orders and the AI log are shared by the team; each person's chats are private to them. All of it is kept in this browser.</p></div>
-      </div></div>`;
-  }
-
-  function NoAccess({ ctx }) {
-    return html`<div class="card" style=${{ maxWidth: 560 }}><h2 style=${{ marginBottom: 6 }}>Not part of your role</h2>
-      <p class="muted" style=${{ marginBottom: 12 }}>${ctx.user.role}s see only what they need for their work. Ask your administrator if you need this page.</p>
-      <a class="btn primary" href="#/home">Back to Ask PalmYield</a></div>`;
-  }
-
   function Settings({ ctx }) {
     const [k, setK] = useState(ctx.key || ""); const [test, setTest] = useState(null);
     async function save() {
@@ -591,7 +619,8 @@
     return html`<div>
       <${Head} eyebrow="Settings" title="Settings" />
       <div class="grid g2">
-        <div class="card"><h2 style=${{ marginBottom: 10 }}>Valuation</h2>
+        <div class="card"><h2 style=${{ marginBottom: 10 }}>You and valuation</h2>
+          <div class="field"><label>Your name</label><input type="text" maxLength="40" placeholder="e.g. Aina Rahman" value=${ctx.user.name === "Team" ? "" : ctx.user.name} onInput=${(e) => ctx.setUserName(e.target.value.trimStart())} /><span class="hint">Shown on work orders and the change log, so everyone sees who did what. Everyone uses the same app; there are no separate roles.</span></div>
           <div class="field"><label>FFB price (RM per tonne)</label><input type="number" min="300" max="2000" step="10" value=${ctx.price} onInput=${(e) => ctx.setPrice(+e.target.value || 930)} /><span class="hint">Used to value every gain. MPOB 2025 average: RM 930.</span></div></div>
         <div class="card"><h2 style=${{ marginBottom: 10 }}>AI assistant</h2>
           <div class="field"><label>Google Gemini API key</label><input type="password" autocomplete="off" placeholder="Paste your key" value=${k} onInput=${(e) => setK(e.target.value)} />
@@ -601,21 +630,7 @@
       </div>
       <div class="card" style=${{ marginTop: 16 }}><h2 style=${{ marginBottom: 8 }}>Demo data</h2>
         <p class="small" style=${{ marginBottom: 10 }}>This hosted demo runs on a synthetic sample, not real SOPB results. Work orders and the AI log are kept in this browser only.</p>
-        <div class="row"><button class="btn" onClick=${() => { if (confirm("Reset work orders, everyone's chats and the AI log in this browser?")) ctx.resetDemo(); }}>Reset demo data</button><a class="btn" href=${STREAMLIT} target="_blank" rel="noopener">Open the Analytics Workbench ↗</a></div></div>
-    </div>`;
-  }
-
-  function SignIn({ ctx }) {
-    return html`<div class="login">
-      <div class="hero"><div><div class="brand" style=${{ padding: 0 }}><img src="icon.svg" alt="" /><div><b>PalmYield</b><small>AI yield assistant</small></div></div>
-        <h1>Ask where yield is lost, why, and what to do first.</h1>
-        <ul><li>An assistant that answers from your own plantation data</li><li>Early warnings before the yield is lost</li><li>Ranked, valued actions turned into work orders</li><li>Each person sees only what their role needs</li></ul></div>
-        <p class="small" style=${{ color: "#8EA698" }}>Demo on a synthetic sample · not real SOPB results</p></div>
-      <div class="panel">
-        <h2 style=${{ fontSize: 24 }}>Sign in</h2>
-        <p class="muted">In production you sign in with your company account (single sign-on). Your role sets what you see. For this demo, pick a person:</p>
-        ${Object.entries(ROLES).map(([k, r]) => html`<button class="role" key=${k} onClick=${() => ctx.signIn(k)}><span class="avatar">${r.initials}</span><span><b>${r.name} · ${r.role}</b><span class="small muted">${r.does}</span></span><span style=${{ marginLeft: "auto" }}>→</span></button>`)}
-        <p class="small muted">Sign-in is simulated in this demo; no password is stored.</p></div>
+        <div class="row"><button class="btn" onClick=${() => { if (confirm("Reset work orders, chats, the change log and the AI log in this browser?")) ctx.resetDemo(); }}>Reset demo data</button><a class="btn" href=${STREAMLIT} target="_blank" rel="noopener">Open the Analytics Workbench ↗</a></div></div>
     </div>`;
   }
 
@@ -631,7 +646,7 @@
     const allOn = list.length > 0 && picked.length === list.length;
     const toggle = (id) => setSel((x) => (x.includes(id) ? x.filter((y) => y !== id) : [...x, id]));
     return html`<div>
-      <${Head} eyebrow="Ask PalmYield" title="Your chat history" sub=${`${ctx.chats.length} chat${ctx.chats.length === 1 ? "" : "s"} · only you can see your chats`}>
+      <${Head} eyebrow="Ask PalmYield" title="Your chat history" sub=${`${ctx.chats.length} chat${ctx.chats.length === 1 ? "" : "s"} · kept in this browser`}>
         <button class="btn sm primary" onClick=${ctx.newChat}>＋ New chat</button>
       </${Head}>
       <div class="card">
@@ -662,53 +677,61 @@
     </div></div>`;
   }
 
-  /* ---------- Notifications: what changed for this person ---------- */
+  /* ---------- Notifications: what changed (one list for everyone) ---------- */
   function notifications(D, S, ctx) {
-    const { user, role, orders } = ctx;
+    const { orders } = ctx;
     const today = new Date().toISOString().slice(0, 10);
     const ago = (iso) => { const m = Math.round((Date.now() - new Date(iso)) / 60000); return m < 1 ? "now" : m < 60 ? m + " min ago" : m < 1440 && m > 0 ? Math.round(m / 60) + " h ago" : new Date(iso).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" }); };
     const out = [];
-    const mine = (o) => !user.teams || user.teams.includes(o.owner);
     const short = (o) => `${o.id} · ${o.action.split(";")[0]}`;
     Object.values(orders).forEach((o) => {
-      if (user.teams && mine(o) && o.status === "todo") out.push({ at: o.created, icon: "☑", text: `New task: ${short(o)}`, href: "#/tasks" });
-      if (o.status !== "done" && o.due < today && (mine(o) || ctx.canAssign)) out.push({ at: o.due + "T00:00:00.000Z", icon: "⚠", text: `${o.id} is late (due ${o.due})`, href: user.teams ? "#/tasks" : "#/actions/board" });
-      if (role === "manager" && o.status === "done" && o.doneAt) out.push({ at: o.doneAt, icon: "✓", text: `${o.id} done by ${(o.proof && o.proof.by) || o.owner}${o.proof && o.proof.photo ? " · with photo" : ""}`, href: "#/actions/board" });
-      if (role === "manager" && o.status === "inprog") { const h = (o.history || []).filter((x) => x.kind === "status" && x.v === "inprog").pop(); if (h) out.push({ at: h.at, icon: "▶", text: `${o.id} started by ${h.by}`, href: "#/actions/board" }); }
+      if (o.status === "todo" && o.created) out.push({ at: o.created, icon: "☑", text: `New work order: ${short(o)}`, href: "#/tasks" });
+      if (o.status !== "done" && o.due < today) out.push({ at: o.due + "T00:00:00.000Z", icon: "⚠", text: `${o.id} is late (due ${o.due})`, href: "#/actions/board" });
+      if (o.status === "done" && o.doneAt) out.push({ at: o.doneAt, icon: "✓", text: `${o.id} done by ${(o.proof && o.proof.by) || o.owner}${o.proof && o.proof.photo ? " · with photo" : ""}`, href: "#/actions/board" });
+      if (o.status === "inprog") { const h = (o.history || []).filter((x) => x.kind === "status" && x.v === "inprog").pop(); if (h) out.push({ at: h.at, icon: "▶", text: `${o.id} started by ${h.by}`, href: "#/actions/board" }); }
     });
     const cycle = D.meta.cycle_dates.at(-1) + "T12:00:00.000Z";
-    if (D.meta.published_at) out.push({ at: D.meta.published_at, icon: "⛁", text: `New data from the analytics team: ${D.meta.published_from} (${D.meta.blocks} blocks)`, href: role === "admin" ? "#/system" : "#/home" });
-    if (role === "manager" || role === "agronomist") out.push({ at: cycle, icon: "⚠", text: `${S.high} blocks at high risk next cycle: act before the harvest`, href: "#/warnings" });
-    if (role === "admin") {
-      if (!ctx.key) out.push({ at: cycle, icon: "✦", text: "AI is using built-in answers: add the Gemini key in Settings", href: "#/settings" });
-    }
+    if (D.meta.published_at) out.push({ at: D.meta.published_at, icon: "⛁", text: `New data from the analytics team: ${D.meta.published_from} (${D.meta.blocks} blocks)`, href: "#/system" });
+    out.push({ at: cycle, icon: "⚠", text: `${S.high} blocks at high risk next cycle: act before the harvest`, href: "#/warnings" });
+    if (!ctx.key) out.push({ at: cycle, icon: "✦", text: "AI is using built-in answers: add the Gemini key in Settings", href: "#/settings" });
     return out.sort((a, b) => b.at.localeCompare(a.at)).slice(0, 12).map((n) => ({ ...n, when: ago(n.at) }));
   }
 
   /* ---------- App ---------- */
   function App({ D, fresh, applyFresh }) {
     const route = useRoute();
-    const params = new URLSearchParams(location.search);
-    const option = "B";  // one complete product: AI, SAP link, company sign-in, roles
-    const [role, setRole] = usePersist("role", ROLES[params.get("role")] ? params.get("role") : null);
+    const option = "B";  // one complete product: AI, data link, one access level for everyone
+    const role = "team";  // kept for code that reads ctx.role; there are no separate roles any more
+    const [userName, setUserName] = usePersist("userName", "");
     const [estate, setEstate] = usePersist("estate", "");
     const [price, setPrice] = usePersist("price", D.meta.price);
     const [key, setKey] = usePersist("gemini", "");
     const [orders, setOrders] = usePersist("orders.v3", () => seedOrders(D));
+    useEffect(() => { if (store.get("orders.v3", null) == null) store.set("orders.v3", orders); }, []);  // saved, so the change log can read their history
     const [seen, setSeen] = usePersist("seen", {});
     const [bell, setBell] = useState(false);
     const [chatMenu, setChatMenu] = useState(null);
     const [modal, setModal] = useState(null);
     const [aiLog, setAiLog] = usePersist("ailog", []);
     const [pending, setPending] = useState(null);
-    const [chatsBy, setChatsBy] = usePersist("chats.v2", {});  // { role: [chat, ...] }: each person sees only their own chats
-    const chats = (role && chatsBy[role]) || [];
+    // One chat list on this device. Chats saved under the old role logins are merged in once, newest first.
+    const [chatsBy, setChatsBy] = usePersist("chats.v2", {});
+    useEffect(() => {
+      const old = Object.keys(chatsBy).filter((k) => k !== role);
+      if (!old.length) return;
+      setChatsBy((all) => {
+        const seenIds = new Set(), merged = [];
+        [...(all[role] || []), ...old.flatMap((k) => all[k] || [])].sort((a, b) => (b.at || 0) - (a.at || 0))
+          .forEach((c) => { if (!seenIds.has(c.id)) { seenIds.add(c.id); merged.push(c); } });
+        return { [role]: merged.slice(0, 50) };
+      });
+    }, []);
+    const chats = chatsBy[role] || [];
     const [chatKey, setChatKey] = useState(0);
     const [toastMsg, setToast] = useState(null);
     const [menu, setMenu] = useState(false);
     useEffect(() => { setMenu(false); setBell(false); setChatMenu(null); }, [route.join("/")]);
     useEffect(() => { const f = () => toast("Storage on this device is full: the last change was not kept. Reset the demo data in Settings."); addEventListener("py-store-full", f); return () => removeEventListener("py-store-full", f); }, []);
-    useEffect(() => { if (user) document.title = "PalmYield · " + user.role; }, [role]);
     useEffect(() => {  // printing: switch to the A4 layout first so the charts redraw at page width
       const root = document.documentElement;
       const pre = () => { root.classList.add("print-prep"); dispatchEvent(new Event("py-fit")); };
@@ -718,14 +741,13 @@
     }, []);
     const toast = (m) => { setToast(m); clearTimeout(window.__t); window.__t = setTimeout(() => setToast(null), 2600); };
     const S = useMemo(() => PY.scope(D, estate, price), [estate, price]);
-    const user = ROLES[role] || null;
-    const allowed = (pg) => !!user && user.pages.includes(pg === "chat" || pg === "assistant" || pg === "chats" ? "home" : pg);
+    const user = useMemo(() => makeUser(userName), [userName]);
+    const allowed = () => true;  // every page is open to everyone
     const due = (days) => { const d = new Date(); d.setDate(d.getDate() + days); return d.toISOString().slice(0, 10); };
     const ctx = {
       D, S, option, role, user, estate, price, key, orders, aiLog, pending, chats, allowed,
-      canAssign: ["manager", "agronomist"].includes(role),
-      setEstate, setPrice, setKey,
-      signIn: (k) => { setRole(k); go("home"); },
+      canAssign: true,
+      setEstate, setPrice, setKey, setUserName,
       ask: (q) => { setPending(q); setChatKey((k) => k + 1); go("home"); },
       newChat: () => { setChatKey((k) => k + 1); go("home"); },
       saveChat: (c) => setChatsBy((all) => {  // keep a renamed title and the star when a chat continues
@@ -761,27 +783,27 @@
         return { ...o, [id]: { ...old, ...extra, ...patch, history: [...(old.history || []), ...ev] } };
       }),
       removeOrder: (id) => setOrders((o) => { const n = { ...o }; delete n[id]; return n; }),
-      resetDemo: () => { setOrders(seedOrders(D)); setAiLog([]); setChatsBy({}); setSeen({}); toast("Demo data reset"); },
+      resetDemo: () => { setOrders(seedOrders(D)); setAiLog([]); setChatsBy({}); setSeen({}); if (window.PYLOG) PYLOG.clear(); toast("Demo data reset"); },
       toast,
     };
 
-    if (!user) return html`<${SignIn} ctx=${ctx} />`;
     const [page, sub] = route;
-    const myOpen = Object.values(orders).filter((o) => o.status !== "done" && (!user.teams || user.teams.includes(o.owner))).length;
+    const myOpen = Object.values(orders).filter((o) => o.status !== "done").length;
     const notes = notifications(D, S, ctx);
     const lastSeen = seen[role] || "";
     const unread = notes.filter((n) => n.at > lastSeen).length;
     const openBell = () => { if (!bell) setTimeout(() => setSeen((x) => ({ ...x, [role]: new Date().toISOString() })), 1500); setBell(!bell); };
     const NAV = [
-      ["", [["home", "✦", "Ask PalmYield"], ["dashboard", "◉", "Dashboard"], ["tasks", "☑", "My tasks", myOpen]]],
+      ["", [["home", "✦", "Map and chat"], ...(window.PYPERF ? [["perf", "▤", "Performance"]] : []), ["dashboard", "◉", "Dashboard"], ["tasks", "☑", "Tasks", myOpen]]],
       ["Act", [["warnings", "⚠", "Early warnings", S.high], ["actions", "✓", "Action plan"]]],
       ["Explore", [["map", "⌖", "Block map"], ["simulator", "⇅", "What-if simulator"], ["insights", "◈", "Why yield differs"]]],
-      ["System", [["system", "⛁", "Data and system"], ["access", "⚿", "Access"], ["settings", "⚙", "Settings"]]],
+      ["System", [["system", "⛁", "Data and system"], ["settings", "⚙", "Settings"]]],
     ].map(([sec, items]) => [sec, items.filter(([k]) => allowed(k))]).filter(([, items]) => items.length);
     const pages = {
-      home: () => html`<${window.PYAsk} key=${"new" + chatKey} D=${D} S=${S} ctx=${ctx} />`,
-      chat: () => html`<${window.PYAsk} key=${"chat" + sub + chatKey} D=${D} S=${S} ctx=${ctx} chatId=${sub} />`,
-      assistant: () => html`<${window.PYAsk} key=${"new" + chatKey} D=${D} S=${S} ctx=${ctx} />`,
+      home: () => html`<${MapChat} D=${D} S=${S} ctx=${ctx} chatKey=${chatKey} />`,
+      chat: () => html`<${MapChat} D=${D} S=${S} ctx=${ctx} chatKey=${chatKey} chatId=${sub} />`,
+      assistant: () => html`<${MapChat} D=${D} S=${S} ctx=${ctx} chatKey=${chatKey} />`,
+      perf: () => (window.PYPERF ? html`<${PYPERF.Page} key=${route.join("/")} D=${D} S=${S} ctx=${ctx} route=${route} />` : html`<div class="card"><h2>Performance view not loaded</h2><p class="muted">Add perf.js to index.html.</p></div>`),
       dashboard: () => html`<${Home} D=${D} S=${S} ctx=${ctx} />`,
       warnings: () => html`<${Warnings} D=${D} S=${S} ctx=${ctx} />`,
       actions: () => html`<${Actions} D=${D} S=${S} ctx=${ctx} sub=${sub} />`,
@@ -793,7 +815,6 @@
       settings: () => html`<${Settings} ctx=${ctx} />`,
       tasks: () => html`<${Tasks} D=${D} S=${S} ctx=${ctx} />`,
       chats: () => html`<${Chats} ctx=${ctx} />`,
-      access: () => html`<${Access} ctx=${ctx} />`,
     };
     const starred = byStar(chats.filter((c) => c.pinned)), recent = chats.filter((c) => !c.pinned).slice(0, 6);
     const chatRow = (c) => html`<div key=${c.id} class=${"chat-row" + (page === "chat" && sub === c.id ? " on" : "") + (chatMenu === c.id ? " open" : "")}>
@@ -804,12 +825,12 @@
         <button role="menuitem" onClick=${() => { ctx.askRename(c); setChatMenu(null); }}>✎ Rename</button>
         <button role="menuitem" class="danger" onClick=${() => { ctx.askDelete([c.id]); setChatMenu(null); }}>🗑 Delete</button></div>`}
     </div>`;
-    const view = pages[page] ? (allowed(page) ? pages[page]() : html`<${NoAccess} ctx=${ctx} />`) : pages.home();
+    const view = pages[page] ? pages[page]() : pages.home();
     return html`<div class="shell">
       <aside class=${"side" + (menu ? " open" : "")}>
         <a class="brand" href="#/home"><img src="icon.svg" alt="" /><div><b>PalmYield</b><small>AI yield assistant</small></div></a>
         <button class="newchat" onClick=${ctx.newChat}><span>＋</span> New chat</button>
-        ${NAV.map(([sec, items]) => html`<div key=${sec || "main"}>${sec ? html`<div class="nav-sec">${sec}</div>` : ""}<nav class="nav">${items.map(([k, ico, label, pill]) => html`<a key=${k} href=${"#/" + k} class=${page === k || (k === "map" && page === "block") || (k === "home" && (page === "chat" || page === "assistant")) ? "on" : ""}><span class="ico">${ico}</span>${label}${pill ? html`<span class="pill">${pill}</span>` : ""}</a>`)}</nav></div>`)}
+        ${NAV.map(([sec, items]) => html`<div key=${sec || "main"}>${sec ? html`<div class="nav-sec">${sec}</div>` : ""}<nav class="nav">${items.map(([k, ico, label, pill]) => html`<a key=${k} href=${"#/" + k} class=${page === k || (k === "map" && page === "block") || (k === "perf" && page === "perf") || (k === "home" && (page === "chat" || page === "assistant")) ? "on" : ""}><span class="ico">${ico}</span>${label}${pill ? html`<span class="pill">${pill}</span>` : ""}</a>`)}</nav></div>`)}
         ${starred.length > 0 && html`<div class="nav-sec">Starred</div><nav class="recent">${starred.map(chatRow)}</nav>`}
         ${recent.length > 0 && html`<div class="nav-sec">Recent chats</div><nav class="recent">${recent.map(chatRow)}</nav>`}
         ${chats.length > 0 && html`<a class="all-chats" href="#/chats">All chats (${chats.length}) →</a>`}
@@ -825,11 +846,10 @@
           <div class="bell-wrap"><button class="btn sm bell" onClick=${openBell} aria-label="Notifications" title="Notifications">🔔${unread > 0 ? html`<span class="badge">${unread}</span>` : ""}</button>
             ${bell && html`<div class="bell-back" onClick=${() => setBell(false)}></div><div class="bell-pop"><div class="bell-head"><b>Notifications</b></div>
               ${notes.length ? notes.map((n, i) => html`<a key=${i} class=${"note-i" + (n.at > lastSeen ? " new" : "")} href=${allowed(n.href.slice(2).split("/")[0]) ? n.href : "#/home"} onClick=${() => setBell(false)}><span class="ico">${n.icon}</span><span><span>${n.text}</span><span class="small muted" style=${{ display: "block" }}>${n.when}</span></span></a>`) : html`<p class="muted small" style=${{ padding: 12 }}>Nothing new.</p>`}</div>`}</div>
-          <div class="user"><span class="avatar">${user.initials}</span><span class="hide-sm"><b>${user.name}</b><br /><span class="small muted">${user.role}</span></span>
-            <button class="btn sm" onClick=${() => { setRole(null); location.hash = "#/home"; }}>Sign out</button></div>
+          <a class="user" href="#/settings" title="Change your name in Settings"><span class="avatar">${user.initials}</span><span class="hide-sm"><b>${user.name}</b><br /><span class="small muted">${user.role}</span></span></a>
         </header>
         ${fresh && html`<div class="update-bar" role="status"><span>⛁ <b>New data from the analytics team</b> · ${fresh.meta.published_from} · published ${new Date(fresh.meta.published_at).toLocaleString("en-GB", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })}</span><button class="btn sm primary" onClick=${applyFresh}>Update now</button></div>`}
-        <main class=${"content" + (!pages[page] || page === "home" || page === "chat" || page === "assistant" ? " wide" : "")}>${view}</main>
+        <main class=${"content" + (!pages[page] || page === "home" || page === "chat" || page === "assistant" ? " wide home" : "")}>${view}</main>
       </div>
       ${modal && html`<${Dialog} modal=${modal} close=${() => setModal(null)} ctx=${ctx} />`}
       ${toastMsg && html`<div class="toast">${toastMsg}</div>`}

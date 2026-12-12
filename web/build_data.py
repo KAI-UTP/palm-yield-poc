@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import pandas as pd  # noqa: E402
 
+from core.perf import harvest_timing  # noqa: E402
 from core.store import FFB_PRICE_2025, load_results  # noqa: E402
 
 LEVER_COLS = ["harvest_round", "road_access", "drain_upkeep", "flooding", "leaf_k", "leaf_mg",
@@ -132,6 +133,7 @@ def build(base=ROOT / "data", source_name=None, published_by=None):
         "relations": relations(df),
         "rain_lags": rain_lags(df),
         "cycle_days": r2(df.harvest_interval_days.median(), 0),
+        "harvest": harvest_timing(df),  # William: harvest timing and income (core/perf.py)
         "cv_sample":records(r.M["forecast_cv"].sample(600, random_state=1)[["actual_next", "predicted"]]),
     }
     return data

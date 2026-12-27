@@ -1,8 +1,8 @@
 {
   "model": {
-    "mae": 1.632,
-    "rmse": 2.057,
-    "r2": 0.77
+    "mae": 1.62,
+    "rmse": 2.039,
+    "r2": 0.774
   },
   "chosen_model": "Gradient boosting",
   "baseline_same_as_last_cycle": {
@@ -17,7 +17,7 @@
   },
   "rows": 2560,
   "blocks": 640,
-  "mae_improvement_vs_last_cycle_pct": 16.4,
+  "mae_improvement_vs_last_cycle_pct": 17.0,
   "range_80_half_width": 2.64,
-  "range_80_coverage_pct": 79.8
+  "range_80_coverage_pct": 80.2
 }
